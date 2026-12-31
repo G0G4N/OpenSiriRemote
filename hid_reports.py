@@ -2,11 +2,19 @@ from buttons import BUTTON_MASKS
 
 
 class HIDReports:
-    def __init__(self, button_handler=None, trackpad_handler=None):
+    def __init__(
+        self,
+        button_handler=None,
+        trackpad_handler=None,
+        multitouch_handler=None
+    ):
         self.last_buttons = 0
 
         self.button_handler = button_handler
         self.trackpad_handler = trackpad_handler
+        self.multitouch_handler = multitouch_handler
+
+        self.two_finger_active = False
 
     def emit_button(self, name, pressed):
         """Send physical remote button events."""
@@ -29,22 +37,31 @@ class HIDReports:
         self.last_buttons = buttons
 
     def release_touch(self):
-        """Release finger contact without releasing mouse clicks."""
+        """Release all finger contacts without releasing physical clicks."""
+
+        if self.multitouch_handler is not None:
+            self.multitouch_handler.release()
+
         if self.trackpad_handler is not None:
+            if self.two_finger_active:
+                self.trackpad_handler.tap_candidate = False
+
             self.trackpad_handler.handle_touch(0, 0, 0)
 
+        self.two_finger_active = False
+
     def decode_touch(self, data):
-        """Decode trackpad coordinates, pressure and click state."""
+        """Decode and route one-finger or two-finger touch reports."""
+
         finger_count = data[0]
         buttons = data[1]
 
-        # Full raw trackpad packet
         print(
             f"\nTRACKPAD RAW ({len(data)} bytes): "
             f"{data.hex(' ')}"
         )
 
-        # Trackpad owns its click handling
+        # Preserve physical click handling
         if self.trackpad_handler is not None:
             self.trackpad_handler.process_click(buttons)
 
@@ -54,15 +71,14 @@ class HIDReports:
         print(f" Constant: 0x{data[2]:02X}")
         print(f" Counter?: {data[3:6].hex(' ')}")
 
-        # Each finger uses a 7-byte block
+        active_fingers = []
+
         for i in range(finger_count):
             offset = 6 + i * 7
             finger = data[offset:offset + 7]
 
-            # X coordinate: 8 zones
             x = finger[0] + 255 * (finger[1] & 0x07)
 
-            # Y coordinate: signed 8-bit
             y = int.from_bytes(
                 finger[2:3],
                 "little",
@@ -76,6 +92,7 @@ class HIDReports:
             print(f" X: {x}")
             print(f" Y: {y}")
             print(f" Pressure: {pressure}")
+
             print(
                 f" Unknown: "
                 f"{finger[3]:02X} "
@@ -83,11 +100,52 @@ class HIDReports:
                 f"{finger[6]:02X}"
             )
 
-            # First finger controls cursor and edge scrolling
-            if i == 0 and self.trackpad_handler is not None:
+            if pressure > 0:
+                # Convert signed Y to a nonnegative range
+                active_fingers.append((x, y + 128))
+
+        # Two fingers: native multitouch
+        if len(active_fingers) == 2:
+            if not self.two_finger_active:
+                print("MULTITOUCH: Two fingers detected")
+
+                if self.trackpad_handler is not None:
+                    self.trackpad_handler.tap_candidate = False
+                    self.trackpad_handler.tap_start_time = None
+                    self.trackpad_handler.handle_touch(0, 0, 0)
+
+                self.two_finger_active = True
+
+            if self.multitouch_handler is not None:
+                self.multitouch_handler.update(active_fingers)
+
+            return
+
+        # Transition out of multitouch
+        if self.two_finger_active:
+            print("MULTITOUCH: Gesture ended")
+
+            if self.multitouch_handler is not None:
+                self.multitouch_handler.release()
+
+            self.two_finger_active = False
+
+            if self.trackpad_handler is not None:
+                self.trackpad_handler.tap_candidate = False
+
+        # One finger: existing mouse behavior
+        if len(active_fingers) == 1:
+            if self.trackpad_handler is not None:
+                x, shifted_y = active_fingers[0]
+
                 self.trackpad_handler.handle_touch(
-                    x, y, pressure
+                    x,
+                    shifted_y - 128,
+                    1
                 )
+
+        else:
+            self.release_touch()
 
     def handle_packet(self, data):
         """Route incoming HID packets to their handlers."""

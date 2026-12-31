@@ -14,6 +14,8 @@ from buttons import BUTTON_ACTIONS, Buttons
 from evdev import UInput, ecodes
 from trackpad import Trackpad
 
+from multitouch import MultiTouch
+
 from buttons import BUTTON_MASKS
 
 class _InputDelegate(DefaultDelegate):
@@ -62,20 +64,23 @@ class SiriBluetooth:
     
         # Initialize trackpad handler
         self.trackpad = Trackpad(self.mouse)
+        self.multitouch = MultiTouch()
     
         # Initialize HID decoder
         self.decoder = HIDReports(
             button_handler=self.buttons,
-            trackpad_handler=self.trackpad
+            trackpad_handler=self.trackpad,
+            multitouch_handler=self.multitouch
         )
 
     def connect(self):
         if self.remote is not None:
             return
 
-        print("Connecting to Siri Remote...")
+        print("Connecting to Siri Remote...", flush=True)
 
         remote = None
+        stage = "creating BLE connection"
 
         try:
             remote = Peripheral(
@@ -83,50 +88,69 @@ class SiriBluetooth:
                 addrType="public"
             )
 
+            print("BLE connection established!", flush=True)
+
+            stage = "setting notification delegate"
             remote.setDelegate(
                 _InputDelegate(self.on_input)
             )
 
-            # Enable HID notifications
+            print("Notification delegate installed", flush=True)
+
+            stage = "enabling HID notifications"
             remote.writeCharacteristic(
                 0x0024,
                 b"\x01\x00",
                 withResponse=True
             )
 
-            # Initialize Siri Remote input
+            print("HID notifications enabled!", flush=True)
+
+            stage = "initializing remote input"
             remote.writeCharacteristic(
                 0x001D,
                 b"\xAF",
                 withResponse=True
             )
 
+            print("Remote input initialized!", flush=True)
+
             self.remote = remote
 
-            print("Siri Remote connected and ready!")
+            print("Siri Remote connected and ready!", flush=True)
 
-        except Exception:
+        except Exception as error:
+            print(
+                f"CONNECTION FAILED during {stage}: "
+                f"{type(error).__name__}: {error}",
+                flush=True
+            )
+
             if remote is not None:
                 try:
                     remote.disconnect()
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    print(f"Cleanup warning: {cleanup_error}")
 
             raise
         
     def on_input(self, data):
         self.decoder.handle_packet(data)
 
+
     def listen(self):
         failures = 0
-        initial_reset_done = False
+        reset_done = False
 
         while True:
             try:
                 if self.remote is None:
                     print("Attempting Siri Remote connection...")
                     self.connect()
+
+                    # Successful connection
                     failures = 0
+                    reset_done = False
 
                 self.remote.waitForNotifications(1.0)
 
@@ -139,15 +163,21 @@ class SiriBluetooth:
                     self.disconnect()
                 except Exception as cleanup_error:
                     print(f"Cleanup error: {cleanup_error}")
+                    self.remote = None
 
-                # Reset BlueZ only after the first failed attempt
-                if not initial_reset_done:
-                    print("First connection failed. Resetting BlueZ connection...")
+                # Try normally first, then reset after 5 failures
+                if failures >= 5 and not reset_done:
+                    print(
+                        "Repeated connection failures. "
+                        "Resetting BlueZ connection once..."
+                    )
+
                     self.reset_bluetooth_connection()
-                    initial_reset_done = True
+                    reset_done = True
 
-                    # Allow the disconnect to finish
+                    # Give Bluetooth time to settle
                     time.sleep(2)
+
                 else:
                     print(
                         f"Retrying in 2 seconds "
