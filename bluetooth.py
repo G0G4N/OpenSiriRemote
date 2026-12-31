@@ -1,3 +1,4 @@
+from dbm import error
 import time
 
 import subprocess
@@ -57,6 +58,7 @@ class SiriBluetooth:
                 ],
                 ecodes.EV_KEY: [
                     ecodes.BTN_LEFT,
+                    ecodes.BTN_RIGHT,
                 ],
             },
             name="OpenSiriRemote Trackpad"
@@ -152,7 +154,8 @@ class SiriBluetooth:
                     failures = 0
                     reset_done = False
 
-                self.remote.waitForNotifications(1.0)
+                self.trackpad.process_pending_tap()
+                self.remote.waitForNotifications(0.05)
 
             except (BTLEDisconnectError, BTLEException, OSError) as error:
                 failures += 1

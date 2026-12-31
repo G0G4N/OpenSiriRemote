@@ -1,3 +1,4 @@
+
 import time
 from evdev import ecodes
 
@@ -18,6 +19,8 @@ class Trackpad:
         scroll_smoothing=0.35,
         tap_max_duration=0.25,
         tap_max_movement=35,
+        double_tap_max_interval=0.30,
+        double_tap_max_movement=400,
     ):
         self.mouse = mouse
 
@@ -48,24 +51,30 @@ class Trackpad:
         self.scroll_y = None
         self.scroll_remainder = 0.0
         self.scroll_axis = None
-
         self.smooth_scroll_x = None
         self.smooth_scroll_y = None
         self.scroll_hi_remainder = 0.0
         self.scroll_legacy_remainder = 0
 
-        # Trackpad click state
+        # Physical click state
         self.last_click = False
 
-        # Tap-to-click settings
+        # Tap settings
         self.tap_max_duration = tap_max_duration
         self.tap_max_movement = tap_max_movement
-        
-        # Tap tracking state
+        self.double_tap_max_interval = double_tap_max_interval
+        self.double_tap_max_movement = double_tap_max_movement
+
+        # Current tap state
         self.tap_start_time = None
         self.tap_start_x = None
         self.tap_start_y = None
         self.tap_candidate = False
+
+        # Pending single tap
+        self.pending_tap_time = None
+        self.pending_tap_x = None
+        self.pending_tap_y = None
 
     def reset_movement(self):
         """Reset mouse movement tracking."""
@@ -75,11 +84,11 @@ class Trackpad:
         self.remainder_y = 0.0
 
     def reset_scroll(self):
+        """Reset scrolling state."""
         self.scroll_x = None
         self.scroll_y = None
         self.scroll_remainder = 0.0
         self.scroll_axis = None
-
         self.smooth_scroll_x = None
         self.smooth_scroll_y = None
         self.scroll_hi_remainder = 0.0
@@ -102,7 +111,6 @@ class Trackpad:
 
     def handle_edge(self, edges, x, y):
         """Handle smooth edge scrolling."""
-
         for edge in sorted(edges - self.last_edges):
             print(f"EDGE ENTER: {edge}")
 
@@ -122,7 +130,6 @@ class Trackpad:
             self.reset_scroll()
             self.scroll_axis = axis
 
-        # Initialize filtered position
         if self.smooth_scroll_x is None:
             self.smooth_scroll_x = float(x)
             self.smooth_scroll_y = float(y)
@@ -130,15 +137,10 @@ class Trackpad:
 
         old_x = self.smooth_scroll_x
         old_y = self.smooth_scroll_y
-
         alpha = self.scroll_smoothing
 
-        self.smooth_scroll_x += alpha * (
-            x - self.smooth_scroll_x
-        )
-        self.smooth_scroll_y += alpha * (
-            y - self.smooth_scroll_y
-        )
+        self.smooth_scroll_x += alpha * (x - self.smooth_scroll_x)
+        self.smooth_scroll_y += alpha * (y - self.smooth_scroll_y)
 
         dx = self.smooth_scroll_x - old_x
         dy = self.smooth_scroll_y - old_y
@@ -152,7 +154,6 @@ class Trackpad:
             hi_code = ecodes.REL_WHEEL_HI_RES
             legacy_code = ecodes.REL_WHEEL
 
-        # Convert to high-resolution wheel units
         self.scroll_hi_remainder += delta * 120
 
         hi_steps = int(self.scroll_hi_remainder)
@@ -161,19 +162,10 @@ class Trackpad:
         if hi_steps == 0:
             return
 
-        # High-resolution scroll
-        self.mouse.write(
-            ecodes.EV_REL,
-            hi_code,
-            hi_steps
-        )
+        self.mouse.write(ecodes.EV_REL, hi_code, hi_steps)
 
-        # Legacy wheel ticks for compatibility
         self.scroll_legacy_remainder += hi_steps
-
-        legacy_steps = int(
-            self.scroll_legacy_remainder / 120
-        )
+        legacy_steps = int(self.scroll_legacy_remainder / 120)
 
         if legacy_steps != 0:
             self.mouse.write(
@@ -181,14 +173,12 @@ class Trackpad:
                 legacy_code,
                 legacy_steps
             )
-
             self.scroll_legacy_remainder -= legacy_steps * 120
 
         self.mouse.syn()
 
     def handle_movement(self, x, y):
         """Handle smoothed mouse movement."""
-
         if self.smooth_x is None or self.smooth_y is None:
             self.smooth_x = float(x)
             self.smooth_y = float(y)
@@ -223,60 +213,8 @@ class Trackpad:
             self.mouse.write(ecodes.EV_REL, ecodes.REL_Y, move_y)
             self.mouse.syn()
 
-    def process_click(self, buttons):
-        """Decode the trackpad click bit and detect transitions."""
-        clicked = bool(buttons & TRACKPAD_CLICK_MASK)
-
-        if clicked != self.last_click:
-            self.last_click = clicked
-
-            if clicked:
-                self.tap_candidate = False
-
-            self.handle_click(clicked)
-
-    def start_tap(self, x, y):
-        """Start tracking a possible tap."""
-        self.tap_start_time = time.monotonic()
-        self.tap_start_x = x
-        self.tap_start_y = y
-        self.tap_candidate = True
-
-
-    def update_tap(self, x, y):
-        """Cancel tap if finger moves too far."""
-        if not self.tap_candidate:
-            return
-
-        dx = x - self.tap_start_x
-        dy = (y - self.tap_start_y) * 15.37
-
-        distance_squared = dx * dx + dy * dy
-
-        if distance_squared > self.tap_max_movement ** 2:
-            self.tap_candidate = False
-
-
-    def finish_tap(self):
-        """Generate a click for a valid quick tap."""
-        if self.tap_candidate and self.tap_start_time is not None:
-            duration = time.monotonic() - self.tap_start_time
-
-            if (
-                duration <= self.tap_max_duration
-                and not self.last_click
-            ):
-                self.handle_click(True)
-                self.handle_click(False)
-                print("TAP TO CLICK")
-
-        self.tap_candidate = False
-        self.tap_start_time = None
-        self.tap_start_x = None
-        self.tap_start_y = None
-
     def handle_click(self, pressed):
-        """Send a real left mouse button event."""
+        """Send a left mouse button event."""
         self.mouse.write(
             ecodes.EV_KEY,
             ecodes.BTN_LEFT,
@@ -288,8 +226,114 @@ class Trackpad:
             f"MOUSE LEFT: {'PRESSED' if pressed else 'RELEASED'}"
         )
 
+    def handle_right_click(self):
+        """Send a right mouse click."""
+        self.mouse.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, 1)
+        self.mouse.syn()
+        self.mouse.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, 0)
+        self.mouse.syn()
+
+        print("MOUSE RIGHT: CLICK")
+
+    def clear_pending_tap(self):
+        """Clear a queued single tap."""
+        self.pending_tap_time = None
+        self.pending_tap_x = None
+        self.pending_tap_y = None
+
+    def process_pending_tap(self):
+        """Emit a left-click after the double-tap window expires."""
+        if self.pending_tap_time is None:
+            return
+
+        if (
+            time.monotonic() - self.pending_tap_time
+            >= self.double_tap_max_interval
+        ):
+            self.handle_click(True)
+            self.handle_click(False)
+            print("SINGLE TAP: LEFT CLICK")
+            self.clear_pending_tap()
+
+    def process_click(self, buttons):
+        """Handle physical trackpad click transitions."""
+        clicked = bool(buttons & TRACKPAD_CLICK_MASK)
+
+        if clicked != self.last_click:
+            self.last_click = clicked
+
+            if clicked:
+                self.tap_candidate = False
+                self.clear_pending_tap()
+
+            self.handle_click(clicked)
+
+    def start_tap(self, x, y):
+        """Start tracking a possible tap."""
+        self.tap_start_time = time.monotonic()
+        self.tap_start_x = x
+        self.tap_start_y = y
+        self.tap_candidate = True
+
+    def update_tap(self, x, y):
+        """Cancel tap if finger moves too far."""
+        if not self.tap_candidate:
+            return
+
+        dx = x - self.tap_start_x
+        dy = (y - self.tap_start_y) * 15.37
+
+        if dx * dx + dy * dy > self.tap_max_movement ** 2:
+            self.tap_candidate = False
+
+    def finish_tap(self):
+        """Recognize single and double taps."""
+        now = time.monotonic()
+
+        if self.tap_start_time is None:
+            return
+
+        duration = now - self.tap_start_time
+
+        if (
+            self.tap_candidate
+            and duration <= self.tap_max_duration
+            and not self.last_click
+        ):
+            if self.pending_tap_time is not None:
+                elapsed = now - self.pending_tap_time
+                dx = self.tap_start_x - self.pending_tap_x
+                dy = (self.tap_start_y - self.pending_tap_y) * 15.37
+                distance = (dx * dx + dy * dy) ** 0.5
+
+                if (
+                    elapsed <= self.double_tap_max_interval
+                    and distance <= self.double_tap_max_movement
+                ):
+                    self.clear_pending_tap()
+                    self.handle_right_click()
+                    print("DOUBLE TAP: RIGHT CLICK")
+                else:
+                    self.handle_click(True)
+                    self.handle_click(False)
+                    self.clear_pending_tap()
+
+                    self.pending_tap_time = now
+                    self.pending_tap_x = self.tap_start_x
+                    self.pending_tap_y = self.tap_start_y
+            else:
+                self.pending_tap_time = now
+                self.pending_tap_x = self.tap_start_x
+                self.pending_tap_y = self.tap_start_y
+
+        self.tap_candidate = False
+        self.tap_start_time = None
+        self.tap_start_x = None
+        self.tap_start_y = None
+
     def handle_touch(self, x, y, pressure):
-        """Handle mouse movement, edge scrolling, and tap-to-click."""
+        """Handle mouse movement, edge scrolling, and tap gestures."""
+        self.process_pending_tap()
 
         # Finger released
         if pressure <= 0:
@@ -309,7 +353,6 @@ class Trackpad:
             self.touching = True
             print("Finger down")
 
-            # Start tap only outside edge zones
             if not self.detect_edge(x, y) and not self.last_click:
                 self.start_tap(x, y)
             else:
@@ -317,7 +360,6 @@ class Trackpad:
 
         edges = self.detect_edge(x, y)
 
-        # Edge scrolling mode
         if edges:
             self.tap_candidate = False
 
@@ -334,9 +376,6 @@ class Trackpad:
             self.reset_movement()
             self.tap_candidate = False
 
-        # Check if movement cancels tap
         self.update_tap(x, y)
-
-        # Normal mouse movement
         self.handle_edge(set(), x, y)
         self.handle_movement(x, y)
