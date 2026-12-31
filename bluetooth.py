@@ -9,6 +9,10 @@ from bluepy.btle import (
 from hid_reports import HIDReports
 from buttons import Buttons
 
+from evdev import UInput, ecodes
+from trackpad import Trackpad
+
+from buttons import BUTTON_MASKS
 
 class _InputDelegate(DefaultDelegate):
     def __init__(self, callback):
@@ -24,8 +28,35 @@ class SiriBluetooth:
     def __init__(self, mac):
         self.mac = mac
         self.remote = None
+    
         self.buttons = Buttons()
-        self.decoder = HIDReports(button_handler=self.buttons)
+    
+        # Create virtual mouse with movement and scrolling
+        self.mouse = UInput(
+            {
+                ecodes.EV_REL: [
+                    ecodes.REL_X,
+                    ecodes.REL_Y,
+                    ecodes.REL_WHEEL,
+                    ecodes.REL_HWHEEL,
+                    ecodes.REL_WHEEL_HI_RES,
+                    ecodes.REL_HWHEEL_HI_RES,
+                ],
+                ecodes.EV_KEY: [
+                    ecodes.BTN_LEFT,
+                ],
+            },
+            name="OpenSiriRemote Trackpad"
+        )
+    
+        # Initialize trackpad handler
+        self.trackpad = Trackpad(self.mouse)
+    
+        # Initialize HID decoder
+        self.decoder = HIDReports(
+            button_handler=self.buttons,
+            trackpad_handler=self.trackpad
+        )
 
     def connect(self):
         if self.remote is not None:
@@ -50,6 +81,17 @@ class SiriBluetooth:
                 time.sleep(2)
 
         try:
+            # Request larger BLE MTU
+            try:
+                result = remote.setMTU(247)
+                mtu = result.get("mtu", [23])[0]
+
+                print(f"Requested MTU: 247")
+                print(f"Negotiated MTU: {mtu}")
+                print(f"Max notification payload: {mtu - 3} bytes")
+            except BTLEException as error:
+                print(f"MTU negotiation failed: {error}")
+
             remote.setDelegate(_InputDelegate(self.on_input))
 
             # Enable HID input notifications
@@ -72,7 +114,7 @@ class SiriBluetooth:
 
         self.remote = remote
         print("Siri Remote Bluetooth ready")
-
+        
     def on_input(self, data):
         self.decoder.handle_packet(data)
 
@@ -100,8 +142,20 @@ class SiriBluetooth:
                 time.sleep(2)
 
     def disconnect(self):
+        # Disconnect Bluetooth, but keep the virtual mouse alive
+        # so automatic reconnection continues working.
         if self.remote is not None:
             try:
                 self.remote.disconnect()
             finally:
                 self.remote = None
+
+
+    def close(self):
+        # Fully shut down Bluetooth and the virtual mouse
+        try:
+            self.disconnect()
+        finally:
+            if self.mouse is not None:
+                self.mouse.close()
+                self.mouse = None
