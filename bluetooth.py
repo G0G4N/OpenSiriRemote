@@ -1,5 +1,7 @@
 import time
 
+import subprocess
+
 from bluepy.btle import (
     Peripheral,
     DefaultDelegate,
@@ -71,39 +73,21 @@ class SiriBluetooth:
         if self.remote is not None:
             return
 
+        print("Connecting to Siri Remote...")
+
         remote = None
 
-        # Retry connection up to 10 times
-        for attempt in range(1, 11):
-            try:
-                print(f"Bluetooth connection attempt {attempt}/10...")
-                remote = Peripheral(self.mac, addrType="public")
-                print("Bluetooth connected!")
-                break
-
-            except BTLEException as error:
-                print(f"Connection failed: {error}")
-
-                if attempt == 10:
-                    raise
-
-                time.sleep(2)
-
         try:
-            # Request larger BLE MTU
-            try:
-                result = remote.setMTU(247)
-                mtu = result.get("mtu", [23])[0]
+            remote = Peripheral(
+                self.mac,
+                addrType="public"
+            )
 
-                print(f"Requested MTU: 247")
-                print(f"Negotiated MTU: {mtu}")
-                print(f"Max notification payload: {mtu - 3} bytes")
-            except BTLEException as error:
-                print(f"MTU negotiation failed: {error}")
+            remote.setDelegate(
+                _InputDelegate(self.on_input)
+            )
 
-            remote.setDelegate(_InputDelegate(self.on_input))
-
-            # Enable HID input notifications
+            # Enable HID notifications
             remote.writeCharacteristic(
                 0x0024,
                 b"\x01\x00",
@@ -117,38 +101,88 @@ class SiriBluetooth:
                 withResponse=True
             )
 
-        except Exception:
-            remote.disconnect()
-            raise
+            self.remote = remote
 
-        self.remote = remote
-        print("Siri Remote Bluetooth ready")
+            print("Siri Remote connected and ready!")
+
+        except Exception:
+            if remote is not None:
+                try:
+                    remote.disconnect()
+                except Exception:
+                    pass
+
+            raise
         
     def on_input(self, data):
         self.decoder.handle_packet(data)
 
     def listen(self):
+        failures = 0
+        initial_reset_done = False
+
         while True:
             try:
                 if self.remote is None:
+                    print("Attempting Siri Remote connection...")
                     self.connect()
+                    failures = 0
 
                 self.remote.waitForNotifications(1.0)
 
-            except BTLEDisconnectError:
-                print("Siri Remote disconnected. Waiting to reconnect...")
+            except (BTLEDisconnectError, BTLEException, OSError) as error:
+                failures += 1
+
+                print(f"Bluetooth connection error: {error}")
 
                 try:
                     self.disconnect()
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    print(f"Cleanup error: {cleanup_error}")
 
-                time.sleep(2)
+                # Reset BlueZ only after the first failed attempt
+                if not initial_reset_done:
+                    print("First connection failed. Resetting BlueZ connection...")
+                    self.reset_bluetooth_connection()
+                    initial_reset_done = True
 
-            except BTLEException as error:
-                print(f"Bluetooth error: {error}")
-                self.disconnect()
-                time.sleep(2)
+                    # Allow the disconnect to finish
+                    time.sleep(2)
+                else:
+                    print(
+                        f"Retrying in 2 seconds "
+                        f"(failure #{failures})..."
+                    )
+                    time.sleep(2)
+
+    def reset_bluetooth_connection(self):
+        """Clear a potentially stale BlueZ connection."""
+
+        print("Attempting Bluetooth connection recovery...")
+
+        try:
+            result = subprocess.run(
+                [
+                    "bluetoothctl",
+                    "disconnect",
+                    self.mac
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            print(
+                "BlueZ disconnect:",
+                result.stdout.strip()
+                or result.stderr.strip()
+            )
+
+        except subprocess.TimeoutExpired:
+            print("BlueZ disconnect timed out")
+
+        except OSError as error:
+            print(f"BlueZ recovery unavailable: {error}")
 
     def disconnect(self):
         # Disconnect Bluetooth, but keep the virtual mouse alive
