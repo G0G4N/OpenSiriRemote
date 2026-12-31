@@ -1,3 +1,6 @@
+from evdev import ecodes
+
+
 BUTTON_MASKS = {
     0x01: "AIRPLAY",
     0x02: "VOLUME_UP",
@@ -8,7 +11,33 @@ BUTTON_MASKS = {
 }
 
 
+BUTTON_ACTIONS = {
+    "AIRPLAY": ecodes.KEY_LEFTMETA,
+    "VOLUME_UP": ecodes.KEY_VOLUMEUP,
+    "VOLUME_DOWN": ecodes.KEY_VOLUMEDOWN,
+    "PLAY_PAUSE": ecodes.KEY_PLAYPAUSE,
+    "MENU": ecodes.KEY_ESC,
+}
+
+
 class Buttons:
+    def __init__(self, keyboard):
+        self.keyboard = keyboard
+
     def handle_button(self, name, pressed):
-        action = "PRESSED" if pressed else "RELEASED"
-        print(f"Button {name}: {action}")
+        print(
+            f"Button {name}: "
+            f"{'PRESSED' if pressed else 'RELEASED'}"
+        )
+
+        keycode = BUTTON_ACTIONS.get(name)
+
+        if keycode is None:
+            return
+
+        self.keyboard.write(
+            ecodes.EV_KEY,
+            keycode,
+            1 if pressed else 0
+        )
+        self.keyboard.syn()

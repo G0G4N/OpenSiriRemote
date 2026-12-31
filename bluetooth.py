@@ -7,7 +7,7 @@ from bluepy.btle import (
     BTLEDisconnectError,
 )
 from hid_reports import HIDReports
-from buttons import Buttons
+from buttons import BUTTON_ACTIONS, Buttons
 
 from evdev import UInput, ecodes
 from trackpad import Trackpad
@@ -28,8 +28,17 @@ class SiriBluetooth:
     def __init__(self, mac):
         self.mac = mac
         self.remote = None
+
     
-        self.buttons = Buttons()
+    
+        self.keyboard = UInput(
+            {
+                ecodes.EV_KEY: list(BUTTON_ACTIONS.values())
+            },
+            name="OpenSiriRemote Buttons"
+        )
+        
+        self.buttons = Buttons(self.keyboard)
     
         # Create virtual mouse with movement and scrolling
         self.mouse = UInput(
@@ -152,10 +161,13 @@ class SiriBluetooth:
 
 
     def close(self):
-        # Fully shut down Bluetooth and the virtual mouse
         try:
             self.disconnect()
         finally:
             if self.mouse is not None:
                 self.mouse.close()
                 self.mouse = None
+
+            if self.keyboard is not None:
+                self.keyboard.close()
+                self.keyboard = None
